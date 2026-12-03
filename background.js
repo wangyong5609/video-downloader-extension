@@ -280,10 +280,14 @@ async function quickDownload(msg, tab) {
   let it = null;
   let audioUrls = [];
   if (msg.site === 'bili') {
-    const info = ((await run(biliInfo, [[msg.id]])) || {})[msg.id] || {};
-    const r = await run(biliResolve, [{ id: msg.id, cid: info.cid }]);
+    let p = 1;
+    try {
+      p = Number(new URL(msg.url).searchParams.get('p')) || 1;
+    } catch {}
+    const r = await run(biliResolve, [{ id: msg.id, p }]);
     if (!r || r.error) return { error: (r && r.error) || '获取视频地址失败' };
-    it = { id: msg.id, title: info.title || msg.id, author: info.author || '', formats: r.formats, images: [] };
+    const extra = r.extra || {};
+    it = { id: msg.id, title: extra.title || msg.id, author: extra.author || '', formats: r.formats, images: [] };
     audioUrls = r.audioUrls || [];
   } else if (msg.site === 'xhs') {
     const r = await run(xhsResolve, [{ id: msg.id, url: msg.url, title: '' }]);
@@ -332,10 +336,15 @@ async function saveTextFile(filename, ext, text) {
 async function quickSubtitle(msg, tab) {
   if (!tab) return { error: '找不到页面' };
   if (msg.site !== 'bili') return { error: '这个平台不提供字幕' };
-  const res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func: biliSubtitle, args: [msg.id] });
+  let p = 1;
+  try {
+    p = Number(new URL(msg.url).searchParams.get('p')) || 1;
+  } catch {}
+  const res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func: biliSubtitle, args: [msg.id, p] });
   const r = res && res[0] ? res[0].result : null;
   if (!r) return { error: '没有取到数据' };
   if (r.error) return r;
+  if (r.needLogin) return { error: '需要先在浏览器里登录 B站，才能获取字幕。' };
   if (r.none || !r.cues || !r.cues.length) return { ok: true, kind: 'none', title: r.title };
   await saveTextFile(`${r.title}${r.lang ? '.' + r.lang : ''}`, '.srt', buildSubtitleText(r.cues, '.srt'));
   return { ok: true, kind: 'srt', title: r.title, count: r.cues.length, lang: r.lang };
@@ -351,8 +360,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         clearItems(msg.tabId);
         return true;
 
-      case 'startJob':
-        return await createJob(msg.job, sender.tab);
+      case 'startJob': {
+        // 从插件弹窗发出的消息没有 sender.tab，用弹窗传来的 tabId 补上，才能在图标和页面底部显示进度
+        let fromTab = sender.tab;
+        if (!fromTab && msg.tabId != null && msg.tabId >= 0) {
+          try {
+            fromTab = await chrome.tabs.get(msg.tabId);
+          } catch {
+            fromTab = { id: msg.tabId };
+          }
+        }
+        return await createJob(msg.job, fromTab);
+      }
 
       case 'quickSubtitle':
         // 页面上的“字幕”按钮（B站）

@@ -44,14 +44,21 @@ async function biliInfo(bvids) {
   return out;
 }
 
-// B站：下载前才去要视频地址（地址有时效）
+// B站：下载前才去要视频地址（地址有时效）；支持多 P 视频通过 it.p 定位当前分 P
 async function biliResolve(it) {
   try {
     let cid = it.cid;
-    if (!cid) {
+    let extra = null;
+    if (!cid || (it.p && it.p > 1)) {
       const v = await (await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${it.id}`, { credentials: 'include' })).json();
       if (v.code !== 0) return { error: v.message || '获取视频信息失败' };
-      cid = v.data.cid;
+      const d = v.data;
+      const pages = d.pages || [];
+      const page = pages[(Number(it.p) || 1) - 1] || pages[0];
+      cid = (page && page.cid) || d.cid;
+      let title = d.title || it.id;
+      if (pages.length > 1 && page) title += ` - P${page.page} ${page.part}`;
+      extra = { title, author: (d.owner && d.owner.name) || '' };
     }
     const j = await (await fetch(`https://api.bilibili.com/x/player/playurl?bvid=${it.id}&cid=${cid}&qn=0&fnval=4048&fourk=1`, { credentials: 'include' })).json();
     if (j.code !== 0) return { error: j.message || '获取视频地址失败' };
@@ -65,9 +72,9 @@ async function biliResolve(it) {
         urls: [v.baseUrl || v.base_url].concat(v.backupUrl || v.backup_url || []).filter(Boolean),
       }));
       const au = (d.dash.audio || []).slice().sort((a, b) => b.bandwidth - a.bandwidth)[0];
-      return { formats, audioUrls: au ? [au.baseUrl || au.base_url].concat(au.backupUrl || au.backup_url || []).filter(Boolean) : [], images: [] };
+      return { formats, audioUrls: au ? [au.baseUrl || au.base_url].concat(au.backupUrl || au.backup_url || []).filter(Boolean) : [], images: [], extra };
     }
-    if (d.durl && d.durl.length === 1) return { formats: [{ res: 0, codec: 'h264', size: d.durl[0].size, bitrate: 0, urls: [d.durl[0].url].concat(d.durl[0].backup_url || []) }], audioUrls: [], images: [] };
+    if (d.durl && d.durl.length === 1) return { formats: [{ res: 0, codec: 'h264', size: d.durl[0].size, bitrate: 0, urls: [d.durl[0].url].concat(d.durl[0].backup_url || []) }], audioUrls: [], images: [], extra };
     return { error: '这个视频的格式暂不支持批量下载' };
   } catch (e) {
     return { error: String((e && e.message) || e) };
@@ -195,21 +202,29 @@ function pickFormat(formats, pref) {
 
 // ---------- 字幕（都在原页面里执行）----------
 
-// B站：取这个视频的字幕，返回 { title, lang, cues }；视频没有字幕时返回 { none, title }
-async function biliSubtitle(bvid) {
+// B站：取这个视频的字幕，返回 { title, lang, cues }；未登录返回 { needLogin, title }；无字幕返回 { none, title }
+async function biliSubtitle(bvid, p = 1) {
   try {
     const j = async (u) => (await fetch(u, { credentials: 'include' })).json();
     const view = await j(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`);
     if (view.code !== 0) return { error: view.message || '获取视频信息失败' };
     const d = view.data;
-    const pv = await j(`https://api.bilibili.com/x/player/wbi/v2?bvid=${bvid}&cid=${d.cid}`);
+    const pages = d.pages || [];
+    const page = pages[(Number(p) || 1) - 1] || pages[0];
+    const cid = (page && page.cid) || d.cid;
+    let title = d.title;
+    if (pages.length > 1 && page) title += ` - P${page.page} ${page.part}`;
+    const pv = await j(`https://api.bilibili.com/x/player/wbi/v2?bvid=${bvid}&cid=${cid}`);
     const subs = ((pv.data && pv.data.subtitle && pv.data.subtitle.subtitles) || []).filter((x) => x.subtitle_url);
-    if (!subs.length) return { none: true, title: d.title };
+    if (!subs.length) {
+      if (pv.code === -101 || (pv.data && pv.data.login_mid === 0)) return { needLogin: true, title };
+      return { none: true, title };
+    }
     const pick = subs.find((x) => /^zh/i.test(x.lan) && !/^ai-/i.test(x.lan)) || subs.find((x) => /zh/i.test(x.lan)) || subs[0];
     const url = pick.subtitle_url.startsWith('//') ? 'https:' + pick.subtitle_url : pick.subtitle_url;
     const body = await (await fetch(url)).json();
     const cues = (body.body || []).map((c) => ({ start: c.from * 1000, end: c.to * 1000, text: c.content }));
-    return { title: d.title, lang: pick.lan_doc || pick.lan, cues };
+    return { title, lang: pick.lan_doc || pick.lan, cues };
   } catch (e) {
     return { error: String((e && e.message) || e) };
   }

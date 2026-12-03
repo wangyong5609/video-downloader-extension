@@ -3,6 +3,7 @@
 // 界面统一成一种卡片：平台标签 → 标题 → 清晰度 → 一个下载按钮 → 次要操作。
 
 const main = document.getElementById('main');
+let activeTabId = -1; // 当前标签页编号，供弹窗发起下载时回传进度和角标
 
 function h(tag, props, ...children) {
   const el = document.createElement(tag);
@@ -84,6 +85,7 @@ async function biliExtract() {
 
     try {
       const pv = await getJson(`https://api.bilibili.com/x/player/wbi/v2?bvid=${bvid}&cid=${page.cid}`);
+      if (pv && pv.data && typeof pv.data.login_mid === 'number') out.loggedIn = pv.data.login_mid > 0;
       const subs = (pv.data && pv.data.subtitle && pv.data.subtitle.subtitles) || [];
       out.subtitles = subs
         .filter((s) => s.subtitle_url)
@@ -326,7 +328,7 @@ function makeHint() {
 
 // ---------- 发起下载 ----------
 async function startJob(job, hint) {
-  const r = await send({ type: 'startJob', job });
+  const r = await send({ type: 'startJob', job, tabId: activeTabId });
   if (r && r.error) {
     hint.err('启动失败：' + r.error);
     return false;
@@ -338,18 +340,19 @@ async function startJob(job, hint) {
 // 主按钮：点了以后变成“已开始下载”，过几秒恢复，方便再下别的清晰度
 function primaryButton(label, iconName, run) {
   const text = h('span', {}, label);
-  const ic = icon(iconName);
-  const btn = h('button', { class: 'btn primary block' }, ic, text);
+  const btn = h('button', { class: 'btn primary block' }, icon(iconName), text);
   btn.addEventListener('click', async () => {
     btn.disabled = true;
     const ok = await run();
     if (ok) {
       btn.classList.add('done');
-      ic.replaceWith(icon('check'));
+      const curIc = btn.querySelector('.ic');
+      if (curIc) curIc.replaceWith(icon('check'));
       text.textContent = '已开始下载';
       setTimeout(() => {
         btn.classList.remove('done');
-        btn.querySelector('.ic').replaceWith(icon(iconName));
+        const doneIc = btn.querySelector('.ic');
+        if (doneIc) doneIc.replaceWith(icon(iconName));
         text.textContent = label;
         btn.disabled = false;
       }, 3500);
@@ -486,7 +489,9 @@ async function renderBili(tab, slot) {
       sub: [q.size ? '约 ' + fmtSize(q.size) : '', q.codec && q.codec !== 'H.264' ? q.codec : ''].filter(Boolean).join(' · '),
       job: q.single || !info.audio ? { ...base, kind: 'direct', urls: q.urls } : { ...base, kind: 'merge', videoUrls: q.urls, audioUrls: info.audio.urls },
     })),
-    formatNote: '能选到的最高清晰度取决于你在 B站 的登录和会员状态。',
+    formatNote: !info.subtitles.length && info.loggedIn === false
+      ? '能选到的最高清晰度取决于登录和会员状态；登录 B站 后才能获取字幕。'
+      : '能选到的最高清晰度取决于你在 B站 的登录和会员状态。',
     blocks: [],
   };
   if (info.subtitles.length) {
@@ -675,13 +680,22 @@ async function renderYoutube(tab, slot) {
   const view = { platform: 'YouTube', title: info.title, meta: [info.author, fmtDur(info.duration)], blocks: [], actions: [] };
 
   if (info.tracks.length) {
-    const sel = h('select', { class: 'grow' }, info.tracks.map((t, i) => h('option', { value: i }, t.name + (t.auto && !/自动|auto/i.test(t.name) ? '（自动生成）' : ''))));
+    // 字幕语言按中文 > 英文 > 其他排序（人工字幕优先于自动生成），避免默认选到排在字母最前的阿拉伯语等
+    const langRank = (t) => {
+      const l = String(t.lang || '').toLowerCase();
+      if (/^zh(-hans|-cn|-sg)?$/.test(l)) return t.auto ? 3 : 0;
+      if (/^zh/.test(l)) return t.auto ? 3 : 1;
+      if (/^en/.test(l)) return t.auto ? 4 : 2;
+      return t.auto ? 6 : 5;
+    };
+    const tracks = info.tracks.slice().sort((a, b) => langRank(a) - langRank(b));
+    const sel = h('select', { class: 'grow' }, tracks.map((t, i) => h('option', { value: i }, t.name + (t.auto && !/自动|auto/i.test(t.name) ? '（自动生成）' : ''))));
     const zh = h('input', { type: 'checkbox' });
     const save = async (ext) => {
       hint.info('正在获取字幕…');
-      const t = info.tracks[Number(sel.value)];
+      const t = tracks[Number(sel.value)];
       const tlang = zh.checked && !/^zh/i.test(t.lang) ? 'zh-Hans' : '';
-      const uniqueLang = info.tracks.filter((x) => x.lang === t.lang).length === 1;
+      const uniqueLang = tracks.filter((x) => x.lang === t.lang).length === 1;
       const r = (await send({ type: 'ytCaption', tabId: tab.id, track: t, videoId: info.videoId, tlang, uniqueLang, ext, filename: `${info.title}.${tlang || t.lang}` })) || {};
       if (r.ok) return hint.ok(`字幕已保存到“下载”文件夹（共 ${r.count} 句）。`);
       hint.err(
@@ -822,6 +836,7 @@ async function renderResources(tab, slot, hasCard) {
 // =====================================================================
 (async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  activeTabId = tab ? tab.id : -1;
   let host = '';
   try {
     host = new URL(tab.url).hostname;

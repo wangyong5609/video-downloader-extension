@@ -55,6 +55,14 @@ async function fetchBytes(urls, onProgress) {
         if (done) break;
         chunks.push(value);
         got += value.length;
+        // 即使服务器没返回文件总大小，边下边检查也能避免撑爆浏览器内存
+        if (got > MAX_BYTES) {
+          try {
+            reader.cancel();
+          } catch {}
+          tooBig = new Error(`文件太大（已超过 ${(MAX_BYTES / 1073741824).toFixed(1)} GB），超出了浏览器内存能处理的范围。请换一个低一点的清晰度。`);
+          throw tooBig;
+        }
         if (onProgress) onProgress(got, total);
       }
       const out = new Uint8Array(got);
@@ -66,6 +74,7 @@ async function fetchBytes(urls, onProgress) {
       return out;
     } catch (e) {
       lastErr = e;
+      if (tooBig) break;
     }
   }
   throw tooBig || lastErr || new Error('下载失败');
