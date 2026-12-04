@@ -297,7 +297,8 @@ async function quickDownload(msg, tab) {
     const r = await run((id) => {
       const s = window.__vdl;
       if (!s || !s.list) return { nohook: true };
-      return { item: s.list().find((x) => x.id === id) || null };
+      const item = (s.get && s.get(id)) || s.list().find((x) => x.id === id) || null;
+      return { item };
     }, [msg.id]);
     if (!r || r.nohook) return { error: '请刷新一下这个页面，然后再试。' };
     if (!r.item) return { error: '还没读到这个作品的数据。把它点开播放一下，再点下载。' };

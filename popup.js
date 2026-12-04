@@ -631,10 +631,11 @@ async function renderHooked(tab, slot, opt) {
     const firstLine = (it.title || '').split('\n')[0].trim();
     const name = (it.author ? it.author + ' - ' : '') + (firstLine || it.id);
     const res = (f) => (f.width && f.height ? Math.min(f.width, f.height) : f.height || 0);
+    const isHls = (f) => (f.urls || []).length > 0 && (f.urls || []).every((u) => /\.m3u8(\?|$)/i.test(u));
     const seen = new Set();
     const formats = it.formats
       .slice()
-      .sort((x, y) => res(y) - res(x) || Number(x.codec === 'h265') - Number(y.codec === 'h265') || (y.size || y.bitrate) - (x.size || x.bitrate))
+      .sort((x, y) => res(y) - res(x) || Number(isHls(x)) - Number(isHls(y)) || Number(x.codec === 'h265') - Number(y.codec === 'h265') || (y.size || y.bitrate) - (x.size || x.bitrate))
       .filter((f) => {
         const key = `${res(f)}_${res(f) ? '' : f.label}`;
         if (seen.has(key)) return false;

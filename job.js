@@ -35,7 +35,7 @@ const send = (msg) => chrome.runtime.sendMessage(msg);
 // 下载是先放进内存再保存的，单个文件超过这个大小就不下了，免得把浏览器撑爆
 const MAX_BYTES = 1.8 * 1073741824;
 
-async function fetchBytes(urls, onProgress) {
+async function fetchBytesWithUrl(urls, onProgress) {
   let lastErr;
   let tooBig = null;
   for (const url of [].concat(urls)) {
@@ -71,13 +71,17 @@ async function fetchBytes(urls, onProgress) {
         out.set(c, off);
         off += c.length;
       }
-      return out;
+      return { data: out, url };
     } catch (e) {
       lastErr = e;
       if (tooBig) break;
     }
   }
   throw tooBig || lastErr || new Error('下载失败');
+}
+
+async function fetchBytes(urls, onProgress) {
+  return (await fetchBytesWithUrl(urls, onProgress)).data;
 }
 
 async function withRetry(fn, times = 3) {
@@ -173,12 +177,28 @@ function extOf(url, fallback) {
   return fallback;
 }
 
+function isHlsBytes(data) {
+  if (!data || data.length > 2 * 1048576) return false;
+  const head = new TextDecoder().decode(data.subarray(0, 64)).replace(/^\uFEFF/, '').trimStart();
+  return head.startsWith('#EXTM3U');
+}
+
+function isHtmlBytes(data) {
+  if (!data || data.length > 524288) return false;
+  const head = new TextDecoder().decode(data.subarray(0, 64)).trimStart().toLowerCase();
+  return head.startsWith('<!doctype') || head.startsWith('<html');
+}
+
 async function runDirect(job) {
   ui.status('正在下载…');
-  const data = await fetchBytes(job.urls, (got, total) =>
+  const { data, url } = await fetchBytesWithUrl(job.urls, (got, total) =>
     ui.progress(total ? got / total : null, total ? `${mb(got)} / ${mb(total)}` : mb(got))
   );
-  const ext = job.ext || extOf(job.urls[0], '.mp4');
+  if (isHlsBytes(data)) {
+    return await runHls({ ...job, kind: 'hls', urls: [url], prefetchedText: new TextDecoder().decode(data) });
+  }
+  if (isHtmlBytes(data)) throw new Error('拿到的不是视频文件，请刷新原页面后再试');
+  const ext = job.ext || extOf(url || job.urls[0], '.mp4');
   ui.status('正在保存…');
   // 必须写明文件类型，否则 Chrome 会自己猜，可能把扩展名改成 .txt
   const MIME = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.flv': 'video/x-flv', '.mkv': 'video/x-matroska', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.wav': 'audio/wav', '.flac': 'audio/flac' };
@@ -349,11 +369,24 @@ async function downloadPlaylist(url, label, onProgress) {
   return { data: out, fmp4: !!pl.map };
 }
 
+async function fetchFirstText(urls) {
+  let lastErr;
+  for (const u of [].concat(urls)) {
+    try {
+      return { text: await fetchText(u), url: u };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('播放列表获取失败');
+}
+
 async function runHls(job) {
   ui.status('正在读取播放列表…');
-  let url = job.urls[0];
   let audioUrl = '';
-  const text = await fetchText(url);
+  const first = job.prefetchedText ? { text: job.prefetchedText, url: job.urls[0] } : await fetchFirstText(job.urls);
+  let url = first.url;
+  const text = first.text;
   if (text.includes('#EXT-X-STREAM-INF')) {
     const { variants, audios } = parseMaster(text, url);
     if (!variants.length) throw new Error('播放列表里没有找到可用的清晰度');

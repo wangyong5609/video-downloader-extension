@@ -184,10 +184,11 @@ const PROVIDERS = {
   xhs: { list: xhsList, resolve: xhsResolve, gap: 2000 }, // 小红书查得严，慢一点
 };
 
-// 按“清晰度偏好”挑一个版本：同分辨率优先 H.264（兼容性好）
+// 按“清晰度偏好”挑一个版本：同分辨率优先直链 MP4（而非 m3u8）与 H.264（兼容性好）
 function pickFormat(formats, pref) {
-  // 编码优先级：H.264 最通用，其次 H.265，其他（如 AV1）排最后
-  const rank = (f) => (f.codec === 'h264' ? 0 : f.codec === 'h265' ? 1 : 2);
+  const isHls = (f) => (f.urls || []).length > 0 && (f.urls || []).every((u) => /\.m3u8(\?|$)/i.test(u));
+  // 编码优先级：同为 MP4/HLS 时，H.264 最通用，其次 H.265，其他（如 AV1）排最后
+  const rank = (f) => (isHls(f) ? 10 : 0) + (f.codec === 'h264' ? 0 : f.codec === 'h265' ? 1 : 2);
   const sorted = formats.slice().sort((a, b) => b.res - a.res || rank(a) - rank(b) || (b.size || b.bitrate) - (a.size || a.bitrate));
   if (pref === 'max') return sorted[0];
   if (pref === 'min') {

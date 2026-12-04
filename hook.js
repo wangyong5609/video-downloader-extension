@@ -46,13 +46,21 @@
       if (images.length) formats.length = 0;
       if (!formats.length && !images.length) return;
       const st = a.statistics || {};
+      const covers = [];
+      for (const k of Object.keys(v)) {
+        if (!/cover/i.test(k)) continue;
+        const c = v[k];
+        const u = ((c && c.url_list) || []).find((x) => typeof x === 'string' && /^https?:/.test(x));
+        if (u && !covers.includes(u)) covers.push(u);
+      }
       const old = store.awemes[a.aweme_id];
       store.awemes[a.aweme_id] = {
         id: String(a.aweme_id),
         desc: a.desc || '',
         author: (a.author && a.author.nickname) || '',
         secUid: (a.author && a.author.sec_uid) || '',
-        cover: (((v.cover || v.origin_cover || {}).url_list || []).filter((x) => typeof x === 'string' && /^https?:/.test(x))[0]) || (images[0] && images[0].url) || '',
+        cover: (((v.cover || v.origin_cover || {}).url_list || []).find((x) => typeof x === 'string' && /^https?:/.test(x))) || covers[0] || (images[0] && images[0].url) || '',
+        covers,
         duration: v.duration || 0,
         formats,
         images,
@@ -121,7 +129,7 @@
         formats,
         images: [],
         authorId: authorId || (old && old.authorId) || '',
-        cover: fix(p.coverUrl || '') || (old && old.cover) || '',
+        cover: fix(p.coverUrl || (p.coverUrls && p.coverUrls[0] && p.coverUrls[0].url) || '') || (old && old.cover) || '',
         stats: { likes: p.likeCount, comments: p.commentCount, collects: p.collectCount, plays: p.viewCount },
         time: Number(p.timestamp) || 0,
         seq: old ? old.seq : store.seq++,
@@ -212,9 +220,17 @@
         formats.push({ label, codec: 'h264', width: 0, height: m ? Number(m[1]) : 0, size: 0, bitrate: 0, urls: [fix(u)] });
       }
       if (!formats.length) return;
-      const item = { id: String(c.oid || c.mid || ''), title: c.title || c.text || '', author: c.author || c.nickname || '', duration: (Number(c.duration_time) || 0) * 1000, formats, images: [] };
-      if (c.oid) store.items['wbtv:' + c.oid] = item;
-      if (c.mid) store.items['wb:' + c.mid] = item;
+      const item = { id: String(c.oid || c.mid || ''), title: c.title || c.text || '', author: c.author || c.nickname || '', duration: (Number(c.duration_time) || 0) * 1000, formats, images: [], cover: fix(c.cover_image || c.poster || ''), seq: store.seq++ };
+      if (c.oid) {
+        const prev = store.items['wbtv:' + c.oid];
+        if (prev && prev.seq != null) item.seq = prev.seq;
+        store.items['wbtv:' + c.oid] = item;
+      }
+      if (c.mid) {
+        const prev = store.items['wb:' + c.mid];
+        if (prev && prev.seq != null) item.seq = prev.seq;
+        store.items['wb:' + c.mid] = item;
+      }
     } catch {}
   }
 
@@ -260,47 +276,204 @@
     const v = list[0].v;
     return [v.currentSrc, v.src, ...[...v.querySelectorAll('source')].map((s) => s.src)].filter((u, i, arr) => /^https?:/.test(u || '') && arr.indexOf(u) === i);
   };
+  let apolloHref = '';
+  // 快手首屏数据经常直接挂在 __APOLLO_STATE__ 里，接口拦截前先补采一次
+  function ensureSsr() {
+    if (!isKuaishou || !window.__APOLLO_STATE__) return;
+    const hasKs = Object.keys(store.items).some((k) => k.startsWith('ks:'));
+    if (apolloHref !== location.href || !hasKs) {
+      apolloHref = location.href;
+      walk(window.__APOLLO_STATE__, 0);
+    }
+  }
+
+  const resOf = (f) => (f.width && f.height ? Math.min(f.width, f.height) : f.height || 0);
+  function toPublicItem(it, fromDouyin) {
+    if (!it) return null;
+    if (fromDouyin) {
+      return {
+        cover: it.cover || '',
+        id: it.id,
+        title: it.desc,
+        author: it.author,
+        authorId: /^\/user\/self/.test(location.pathname) ? (it.fromProfile ? 'self' : '') : it.secUid,
+        duration: it.duration,
+        formats: it.formats.map((f) => ({ res: resOf(f), codec: f.h265 ? 'h265' : 'h264', size: f.size, bitrate: f.bitrate, urls: f.urls })),
+        images: it.images || [],
+        stats: it.stats || {},
+        time: it.time || 0,
+        seq: it.seq || 0,
+        url: 'https://www.douyin.com/video/' + it.id,
+      };
+    }
+    const url = isKuaishou ? 'https://www.kuaishou.com/short-video/' + it.id : isWeibo && it.authorId ? `https://weibo.com/${it.authorId}/${it.id}` : '';
+    return {
+      cover: it.cover || '',
+      id: it.id,
+      title: it.title,
+      author: it.author,
+      authorId: it.authorId || '',
+      duration: it.duration,
+      formats: it.formats.map((f) => ({ res: resOf(f), codec: f.codec, size: f.size, bitrate: f.bitrate, urls: f.urls })),
+      images: it.images || [],
+      stats: it.stats || {},
+      time: it.time || 0,
+      seq: it.seq || 0,
+      url,
+    };
+  }
+
+  // 从地址里提取路径和文件名，用于对比视频地址或封面图
+  function urlParts(u) {
+    try {
+      const p = new URL(u, location.href);
+      const base = p.pathname.split('/').pop() || '';
+      const cacheKey = p.searchParams.get('clientCacheKey') || '';
+      return { path: p.pathname, base, cacheKey };
+    } catch {
+      return { path: '', base: '', cacheKey: '' };
+    }
+  }
+  function imgTokens(urls) {
+    const paths = new Set();
+    const bases = new Set();
+    for (const u of urls || []) {
+      if (!u || /^data:/i.test(u)) continue;
+      const { path, base, cacheKey } = urlParts(u);
+      if (path && path.length > 8) paths.add(path);
+      if (base && base.length >= 10 && !/^(default|cover|avatar|index|blank|empty)\b/i.test(base)) {
+        const stem = base.replace(/\.[a-z0-9]{2,5}$/i, '');
+        bases.add(stem.length >= 10 ? stem : base);
+        const tilde = stem.split('~')[0];
+        if (tilde && tilde.length >= 10) bases.add(tilde);
+      }
+      if (cacheKey && cacheKey.length >= 8) bases.add(cacheKey.split('.')[0]);
+    }
+    return { paths, bases };
+  }
+  function matchKeyPrefix(key, prefix) {
+    if (!prefix) return true;
+    if (prefix === 'wb:') return key.startsWith('wb:') || key.startsWith('wbtv:');
+    return key.startsWith(prefix);
+  }
+
   // 按播放地址反查是哪个作品
   store.findByUrl = (prefix, urls) => {
+    ensureSsr();
     const paths = new Set();
-    for (const u of urls) {
-      try {
-        paths.add(new URL(u).pathname);
-      } catch {}
+    for (const u of urls || []) {
+      const { path } = urlParts(u);
+      if (path) paths.add(path);
+    }
+    if (!paths.size) return null;
+    if (prefix === 'dy:' || (!prefix && isDouyin)) {
+      for (const a of Object.values(store.awemes)) {
+        for (const f of a.formats || []) {
+          for (const u of f.urls || []) if (paths.has(urlParts(u).path)) return toPublicItem(a, true);
+        }
+      }
+      return null;
     }
     for (const key of Object.keys(store.items)) {
-      if (!key.startsWith(prefix)) continue;
+      if (!matchKeyPrefix(key, prefix)) continue;
       for (const f of store.items[key].formats) {
         for (const u of f.urls) {
-          try {
-            if (paths.has(new URL(u).pathname)) return store.items[key];
-          } catch {}
+          if (paths.has(urlParts(u).path)) return store.items[key];
         }
       }
     }
     return null;
   };
 
+  // 按封面图或视频地址反查（给隔离世界里的 inpage.js 同步调用）
+  function findByImage(prefix, urls) {
+    ensureSsr();
+    const { paths, bases } = imgTokens(urls);
+    if (!paths.size && !bases.size) return null;
+    const hitUrl = (cand) => {
+      if (!cand) return false;
+      const { path, base } = urlParts(cand);
+      if (path && paths.has(path)) return true;
+      if (base && bases.has(base)) return true;
+      for (const b of bases) if (b.length >= 10 && cand.includes(b)) return true;
+      return false;
+    };
+    if (prefix === 'dy:') {
+      for (const a of Object.values(store.awemes)) {
+        if (hitUrl(a.cover) || (a.covers || []).some(hitUrl) || (a.images || []).some((im) => hitUrl(im.url))) return toPublicItem(a, true);
+      }
+      return null;
+    }
+    for (const key of Object.keys(store.items)) {
+      if (!matchKeyPrefix(key, prefix)) continue;
+      const it = store.items[key];
+      if (hitUrl(it.cover) || (it.images || []).some((im) => hitUrl(im.url))) return it;
+    }
+    return null;
+  }
+
+  function findByText(prefix, texts) {
+    ensureSsr();
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const needles = (texts || []).map(norm).filter((s) => s.length >= 10);
+    if (!needles.length) return null;
+    const hit = (title) => {
+      const t = norm(title);
+      if (t.length < 10) return false;
+      for (const n of needles) {
+        if (t === n || (n.length >= 14 && (t.startsWith(n) || n.startsWith(t)))) return true;
+      }
+      return false;
+    };
+    if (prefix === 'dy:') {
+      for (const a of Object.values(store.awemes)) if (hit(a.desc)) return toPublicItem(a, true);
+      return null;
+    }
+    for (const key of Object.keys(store.items)) {
+      if (!matchKeyPrefix(key, prefix)) continue;
+      if (hit(store.items[key].title)) return store.items[key];
+    }
+    return null;
+  }
+
+  document.addEventListener('__vdl_lookup', () => {
+    const doc = document.documentElement;
+    try {
+      const req = JSON.parse(doc.getAttribute('data-vdl-req') || '{}');
+      const prefix = req.prefix || '';
+      let it = req.videoUrls && req.videoUrls.length ? store.findByUrl(prefix, req.videoUrls) : null;
+      if (!it && req.imgUrls && req.imgUrls.length) it = findByImage(prefix, req.imgUrls);
+      if (!it && req.texts && req.texts.length) it = findByText(prefix, req.texts);
+      if (it && it.id) {
+        const pub = prefix === 'dy:' ? it : toPublicItem(it, false);
+        doc.setAttribute('data-vdl-res', JSON.stringify({ id: pub.id, url: pub.url || location.href }));
+      }
+    } catch {}
+  });
+
   // 本页已经加载过的全部作品（批量下载和数据表用），按出现顺序排列
   store.list = () => {
+    ensureSsr();
     const out = [];
-    const res = (f) => (f.width && f.height ? Math.min(f.width, f.height) : f.height || 0);
     if (isDouyin) {
-      const onSelf = /^\/user\/self/.test(location.pathname);
-      for (const a of Object.values(store.awemes)) {
-        out.push({ cover: a.cover || '', id: a.id, title: a.desc, author: a.author, authorId: onSelf ? (a.fromProfile ? 'self' : '') : a.secUid, duration: a.duration, formats: a.formats.map((f) => ({ res: res(f), codec: f.h265 ? 'h265' : 'h264', size: f.size, bitrate: f.bitrate, urls: f.urls })), images: a.images || [], stats: a.stats || {}, time: a.time || 0, seq: a.seq || 0, url: 'https://www.douyin.com/video/' + a.id });
-      }
+      for (const a of Object.values(store.awemes)) out.push(toPublicItem(a, true));
     } else {
       const seen = new Set();
       for (const key of Object.keys(store.items)) {
         const it = store.items[key];
         if (seen.has(it)) continue;
         seen.add(it);
-        const url = isKuaishou ? 'https://www.kuaishou.com/short-video/' + it.id : isWeibo && it.authorId ? `https://weibo.com/${it.authorId}/${it.id}` : '';
-        out.push({ cover: it.cover || '', id: it.id, title: it.title, author: it.author, authorId: it.authorId || '', duration: it.duration, formats: it.formats.map((f) => ({ res: res(f), codec: f.codec, size: f.size, bitrate: f.bitrate, urls: f.urls })), images: it.images || [], stats: it.stats || {}, time: it.time || 0, seq: it.seq || 0, url });
+        out.push(toPublicItem(it, false));
       }
     }
     return out.sort((x, y) => x.seq - y.seq);
+  };
+  store.get = (id) => {
+    ensureSsr();
+    if (!id) return null;
+    if (isDouyin) return toPublicItem(store.awemes[id], true);
+    const hit = store.items['wb:' + id] || store.items['wbtv:' + id] || store.items['ks:' + id] || Object.values(store.items).find((x) => x.id === id);
+    return toPublicItem(hit, false);
   };
   // 当前是不是某个博主的主页；是的话返回博主编号，用来只列出这个博主的作品
   store.pageOwner = () => {

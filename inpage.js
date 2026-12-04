@@ -8,15 +8,15 @@
 
   const host = location.hostname;
   const SITE = /(^|\.)douyin\.com$/.test(host)
-    ? { key: 'douyin', re: /\/(?:video|note)\/(\d{8,})/ }
+    ? { key: 'douyin', prefix: 'dy:', re: /\/(?:video|note)\/(\d{8,})/ }
     : /(^|\.)bilibili\.com$/.test(host)
-      ? { key: 'bili', re: /\/video\/(BV[0-9A-Za-z]+)/, subtitle: true } // 只有 B站 有平台自带的字幕
+      ? { key: 'bili', prefix: '', re: /\/video\/(BV[0-9A-Za-z]+)/, subtitle: true } // 只有 B站 有平台自带的字幕
       : /(^|\.)(xiaohongshu|rednote)\.com$/.test(host)
-        ? { key: 'xhs', re: /\/(?:explore|search_result|discovery\/item|user\/profile\/[0-9a-f]+)\/([0-9a-f]{24})/ }
+        ? { key: 'xhs', prefix: '', re: /\/(?:explore|search_result|discovery\/item|user\/profile\/[0-9a-f]+)\/([0-9a-f]{24})/ }
         : /(^|\.)kuaishou\.com$/.test(host)
-          ? { key: 'kuaishou', re: /\/short-video\/([0-9A-Za-z_-]+)/ }
+          ? { key: 'kuaishou', prefix: 'ks:', re: /\/short-video\/([0-9A-Za-z_-]+)/ }
           : /(^|\.)weibo\.com$/.test(host)
-            ? { key: 'weibo', re: /weibo\.com\/\d+\/([A-Za-z0-9]{9})(?:[/?#]|$)/ }
+            ? { key: 'weibo', prefix: 'wb:', re: /(?:weibo\.com\/\d+\/([A-Za-z0-9]{8,20})|weibo\.com\/detail\/(\d{8,20})|weibo\.com\/tv\/show\/([\d:]+))(?:[/?#]|$)/ }
             : null;
   if (!SITE) return;
 
@@ -132,6 +132,48 @@
   }
 
   // ---------- 找出鼠标下面的作品 ----------
+  const matchId = (s) => {
+    const m = s && s.match(SITE.re);
+    return m ? m[1] || m[2] || m[3] || '' : '';
+  };
+
+  // 通过 DOM 属性与主世界 hook.js 同步反查作品 ID（无需异步消息延迟）
+  function hookLookup(videoUrls, imgUrls, texts) {
+    if (!SITE.prefix) return null;
+    try {
+      const doc = document.documentElement;
+      doc.setAttribute('data-vdl-req', JSON.stringify({ prefix: SITE.prefix, videoUrls: videoUrls || [], imgUrls: imgUrls || [], texts: texts || [] }));
+      doc.removeAttribute('data-vdl-res');
+      document.dispatchEvent(new Event('__vdl_lookup'));
+      const raw = doc.getAttribute('data-vdl-res');
+      doc.removeAttribute('data-vdl-req');
+      doc.removeAttribute('data-vdl-res');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function mediaImgs(rootEl) {
+    const out = [];
+    for (const img of (rootEl && rootEl.querySelectorAll('img')) || []) {
+      const u = img.currentSrc || img.src;
+      if (u && !/^data:/i.test(u)) out.push(u);
+    }
+    return out;
+  }
+
+  // 微博信息流卡片里，时间链接往往在头部，不在视频/图片容器外层
+  function findWeiboPostLink(el) {
+    const scope = el.closest && (el.closest('[class*="retweet" i], [class*="repost" i]') || el.closest('article'));
+    if (!scope) return null;
+    for (const a of scope.querySelectorAll('a[href]')) {
+      const id = matchId(a.href);
+      if (id) return { id, url: a.href };
+    }
+    return null;
+  }
+
   // 作品卡片：一个指向作品的链接，外面包着封面
   function cardBox(a) {
     let box = a;
@@ -144,9 +186,17 @@
   }
 
   function fromPlayer(x, y) {
-    for (const v of document.querySelectorAll('video')) {
-      const r = v.getBoundingClientRect();
-      if (r.width < 240 || r.height < 135 || x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+    const cands = [...document.querySelectorAll('video')]
+      .map((v) => ({ v, r: v.getBoundingClientRect() }))
+      .filter(({ v, r }) => {
+        if (r.width < 240 || r.height < 135 || x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+        if (SITE.key === 'douyin' && v.closest('[data-e2e="feed-live"]')) return false;
+        const st = getComputedStyle(v);
+        return st.visibility !== 'hidden' && parseFloat(st.opacity) > 0;
+      })
+      .sort((a, b) => Number(a.v.paused) - Number(b.v.paused) || Number(Boolean(b.v.currentSrc)) - Number(Boolean(a.v.currentSrc)));
+
+    for (const { v } of cands) {
       let id = '';
       let url = location.href;
       if (SITE.key === 'douyin') {
@@ -154,11 +204,79 @@
         id = (box && box.getAttribute('data-e2e-vid')) || '';
         if (!id) id = new URLSearchParams(location.search).get('modal_id') || '';
       }
-      if (!id) {
-        const m = location.href.match(SITE.re);
-        if (m) id = m[1];
+      if (!id) id = matchId(location.href);
+      if (!id && SITE.key === 'weibo') {
+        const post = findWeiboPostLink(v);
+        if (post) ({ id, url } = post);
+      }
+      if (!id && SITE.prefix) {
+        const videoUrls = [v.currentSrc, v.src, ...[...v.querySelectorAll('source')].map((s) => s.src)].filter((u) => /^https?:/.test(u || ''));
+        const imgs = [v.poster, ...mediaImgs(v.parentElement)].filter(Boolean);
+        const res = hookLookup(videoUrls, imgs);
+        if (res && res.id) {
+          id = res.id;
+          url = res.url || url;
+        }
       }
       if (id) return { el: v, id, url };
+    }
+    return null;
+  }
+
+  function findWeiboCard(els) {
+    for (const el of els.slice(0, 8)) {
+      if (!el.closest || el.closest('header, footer, nav, [class*="_head_"], [class*="avatar" i], [class*="toolbar" i]')) continue;
+      let cur = el;
+      let mediaBox = null;
+      for (let i = 0; i < 6 && cur && cur.tagName !== 'ARTICLE' && cur !== document.body; i++) {
+        if (cur.querySelector('header')) break;
+        const r = cur.getBoundingClientRect();
+        if (r.width >= 140 && r.height >= 90 && r.width <= 860 && r.height <= 960) {
+          const bigImgs = [...cur.querySelectorAll('img')].filter((im) => {
+            const ir = im.getBoundingClientRect();
+            return ir.width >= 80 && ir.height >= 80 && !im.closest('[class*="avatar" i]');
+          });
+          const hasVideo = !!cur.querySelector('video, [class*="video" i], [class*="player" i]');
+          if (hasVideo || bigImgs.length) {
+            mediaBox = cur;
+            // 视频框和整组图框已经够大时不再继续往上包到正文文字
+            if ((hasVideo && r.width >= 220 && r.height >= 120) || bigImgs.length >= 2 || (r.width >= 200 && r.height >= 160)) break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      if (!mediaBox) continue;
+      const post = findWeiboPostLink(mediaBox);
+      if (post) return { el: mediaBox, id: post.id, url: post.url };
+      const v = mediaBox.querySelector('video');
+      const vUrls = v ? [v.currentSrc, v.src].filter((u) => /^https?:/.test(u || '')) : [];
+      const res = hookLookup(vUrls, mediaImgs(mediaBox));
+      if (res && res.id) return { el: mediaBox, id: res.id, url: res.url || location.href };
+    }
+    return null;
+  }
+
+  function findMediaCard(els) {
+    for (const el of els.slice(0, 8)) {
+      if (!el.closest || el.closest('header, nav, [class*="avatar" i], [class*="comment" i]')) continue;
+      let box = el;
+      for (let i = 0; i < 6 && box && box !== document.body; i++) {
+        const r = box.getBoundingClientRect();
+        if (r.width >= 80 && r.height >= 80 && r.width <= 680 && r.height <= 720) {
+          const covers = [...box.querySelectorAll('img')].filter((im) => {
+            const ir = im.getBoundingClientRect();
+            return ir.width >= 75 && ir.height >= 75 && !im.closest('[class*="avatar" i]') && !/^data:/i.test(im.currentSrc || im.src || '');
+          });
+          if (covers.length === 1) {
+            const v = box.querySelector('video');
+            const vUrls = v ? [v.currentSrc, v.src].filter((u) => /^https?:/.test(u || '')) : [];
+            const texts = [covers[0].alt, covers[0].title].filter(Boolean);
+            const res = hookLookup(vUrls, [covers[0].currentSrc || covers[0].src], texts);
+            if (res && res.id) return { el: box, id: res.id, url: res.url || location.href };
+          }
+        }
+        box = box.parentElement;
+      }
     }
     return null;
   }
@@ -169,12 +287,19 @@
     for (const el of els.slice(0, 8)) {
       const a = el.closest ? el.closest('a[href]') : null;
       if (!a) continue;
-      const m = a.href.match(SITE.re);
-      if (!m) continue;
+      const id = matchId(a.href);
+      if (!id) continue;
       const box = cardBox(a);
-      if (box) return { el: box, id: m[1], url: a.href };
+      if (box) return { el: box, id, url: a.href };
     }
-    return fromPlayer(x, y);
+    if (SITE.key === 'weibo') {
+      const wb = findWeiboCard(els);
+      if (wb) return wb;
+    }
+    const player = fromPlayer(x, y);
+    if (player) return player;
+    if (SITE.key === 'kuaishou' || SITE.key === 'douyin') return findMediaCard(els);
+    return null;
   }
 
   // ---------- 悬停时显示下载按钮 ----------
